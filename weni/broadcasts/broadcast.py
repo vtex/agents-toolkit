@@ -5,12 +5,13 @@ This provides the foundation for sending WhatsApp messages
 during tool execution via the Flows WhatsApp Broadcasts API.
 """
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from weni.broadcasts.messages import Message
 
 if TYPE_CHECKING:
-    from weni.broadcasts.sender import BroadcastSender
+    from weni.broadcasts.sender import BroadcastFile, BroadcastSender
     from weni.tool import Tool
 
 # Context variable for storing pending messages per execution context.
@@ -57,32 +58,54 @@ class Broadcast:
         from weni.broadcasts.sender import BroadcastSender
         return BroadcastSender(self._tool.context)
 
-    def send(self, message: Message) -> None:
+    def send(self, message: Message, *, files: Sequence["BroadcastFile"] | None = None) -> None:
         """
         Send a broadcast message to the contact via the Flows API.
 
         Args:
-            message: The Message object to send (Text, Attachment, etc.)
+            message: The Message object to send (Text, QuickReply, and the rest).
+            files: Optional bytes or binary files. None or empty keeps the JSON
+                POST. File bytes are not stored in messages_sent.
         """
         payload = message.format_message()
+        sender = self._get_sender()
+        sender.send(payload, files=files)
         self._tool._register_operation("messages_sent", payload)
 
-        sender = self._get_sender()
-        sender.send(payload)
-
-    def send_many(self, messages: list[Message]) -> None:
+    def send_many(
+        self,
+        messages: list[Message],
+        *,
+        files: Sequence[Sequence["BroadcastFile"] | None] | None = None,
+    ) -> None:
         """
         Send multiple broadcast messages.
 
         Args:
             messages: List of Message objects to send.
+            files: Optional sequence aligned by index with messages. None keeps
+                every message on JSON. A different length is rejected before
+                any file is read and before any POST.
+
+        Raises:
+            BroadcastMediaError: If files and messages have different lengths,
+                or a file fails local checks.
         """
+        from weni.broadcasts.sender import BroadcastMediaError
+
+        if files is not None and len(files) != len(messages):
+            raise BroadcastMediaError(
+                f"files length {len(files)} does not match messages length {len(messages)}."
+            )
         if not messages:
             return
 
-        payloads = [msg.format_message() for msg in messages]
-        for payload in payloads:
-            self._tool._register_operation("messages_sent", payload)
-
         sender = self._get_sender()
-        sender.send_batch(payloads)
+        prepared_jobs = []
+        for index, message in enumerate(messages):
+            payload = message.format_message()
+            message_files = None if files is None else files[index]
+            prepared_jobs.append((payload, sender.prepare(payload, message_files)))
+        for payload, prepared in prepared_jobs:
+            sender.post(prepared)
+            self._tool._register_operation("messages_sent", payload)

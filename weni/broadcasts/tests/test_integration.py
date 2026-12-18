@@ -5,17 +5,28 @@ The body posted to Flows and the messages_sent log must match the golden
 payload, with custom_data nested inside msg when it is provided.
 """
 
+import json
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import io
+
+import requests
+
 import weni  # noqa: F401  -- registers the broadcasts facade on Tool
 from weni.broadcasts.messages import Text
+from weni.broadcasts.sender import BroadcastMediaError, BroadcastSender, BroadcastSenderError
 from weni.broadcasts.tests.golden_payloads import GOLDEN_CASES
 from weni.context import Context
 from weni.responses import FinalResponse
 from weni.tool import Tool
+
+TIMEOUT = (
+    BroadcastSender.BROADCAST_CONNECT_TIMEOUT_SECONDS,
+    BroadcastSender.BROADCAST_READ_TIMEOUT_SECONDS,
+)
 
 CURL_CUSTOM_DATA = {
     "order_id": "1234567890-01",
@@ -83,6 +94,7 @@ class TestBroadcastIntegration:
             "https://flows.weni.ai/api/v2/whatsapp_broadcasts.json",
             headers=EXPECTED_HEADERS,
             json=_body(case.expected_min),
+            timeout=TIMEOUT,
         )
         body = mock_post.call_args.kwargs["json"]
         assert "custom_data" not in body
@@ -115,6 +127,7 @@ class TestBroadcastIntegration:
             "https://flows.weni.ai/api/v2/whatsapp_broadcasts.json",
             headers=EXPECTED_HEADERS,
             json=_body(expected),
+            timeout=TIMEOUT,
         )
 
     @patch("weni.broadcasts.sender.requests.post")
@@ -130,5 +143,197 @@ class TestBroadcastIntegration:
         assert mock_post.call_count == 2
         bodies = [call.kwargs["json"] for call in mock_post.call_args_list]
         assert bodies == [_body(first), _body(second)]
+        assert all(call.kwargs["timeout"] == TIMEOUT for call in mock_post.call_args_list)
         assert "custom_data" not in bodies[0]["msg"]
         assert bodies[1]["msg"]["custom_data"] == {"a": 1}
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_json_400_caught_inside_execute_records_nothing(self, mock_post):
+        mock_post.return_value = _http_error(400, "bad request")
+
+        def send(tool):
+            try:
+                tool.send_broadcast(Text(text="Hello"))
+            except BroadcastSenderError:
+                return
+
+        result = _run(send)
+
+        assert result["messages_sent"] == []
+        assert mock_post.call_count == 1
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_send_posts_bytes_as_multipart(self, mock_post):
+        mock_post.return_value = _mock_response()
+        payload = b"\xff\xd8jpeg"
+
+        result = _run(lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[payload]))
+
+        body = _body({"text": "Hello"})
+        assert result["messages_sent"] == [{"text": "Hello"}]
+        assert b"jpeg" not in str(result["messages_sent"]).encode()
+        _assert_multipart(mock_post, body, [payload])
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_send_broadcast_reads_binary_file(self, mock_post):
+        mock_post.return_value = _mock_response()
+        handle = io.BytesIO(b"png-bytes")
+
+        result = _run(lambda tool: tool.send_broadcast(Text(text="Hello"), files=[handle]))
+
+        assert result["messages_sent"] == [{"text": "Hello"}]
+        assert not handle.closed
+        _assert_multipart(mock_post, _body({"text": "Hello"}), [b"png-bytes"])
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_send_many_mixes_json_and_files(self, mock_post):
+        mock_post.return_value = _mock_response()
+        blob = b"one-file"
+
+        result = _run(
+            lambda tool: tool.broadcasts.send_many(
+                [Text(text="Hello"), Text(text="Pic")],
+                files=[None, [blob]],
+            )
+        )
+
+        assert result["messages_sent"] == [{"text": "Hello"}, {"text": "Pic"}]
+        first, second = mock_post.call_args_list
+        assert first.kwargs["json"] == _body({"text": "Hello"})
+        assert first.kwargs["timeout"] == TIMEOUT
+        assert second.kwargs["data"]["payload"] == json.dumps(_body({"text": "Pic"}))
+        assert second.kwargs["files"] == [("files", blob)]
+        assert "Content-Type" not in second.kwargs["headers"]
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_path_string_and_too_many_files_do_not_post(self, mock_post):
+        # str is not BroadcastFile; the ignore marks a call the runtime must reject.
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=["/tmp/photo.png"])  # type: ignore[list-item]
+        )
+        assert isinstance(error, BroadcastMediaError)
+        assert result["messages_sent"] == []
+        mock_post.assert_not_called()
+
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"a"] * 11)
+        )
+        assert isinstance(error, BroadcastMediaError)
+        assert result["messages_sent"] == []
+        mock_post.assert_not_called()
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_file_position_400_records_nothing(self, mock_post):
+        body = {"files": {"1": ["Unsupported file type: image/gif."]}}
+        mock_post.return_value = _http_error(400, body)
+        blob = b"gif-bytes"
+
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"ok", blob])
+        )
+
+        assert isinstance(error, BroadcastSenderError)
+        assert not isinstance(error, BroadcastMediaError)
+        assert "1" in str(error)
+        assert blob not in str(error).encode()
+        assert result["messages_sent"] == []
+        assert mock_post.call_count == 1
+
+    @patch("weni.broadcasts.sender.requests.post")
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_refusal_records_nothing(self, mock_post, status):
+        mock_post.return_value = _http_error(status, {"detail": "nope"})
+
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"abc"])
+        )
+
+        assert isinstance(error, BroadcastSenderError)
+        assert result["messages_sent"] == []
+        assert mock_post.call_count == 1
+
+    @patch("weni.broadcasts.sender.time.sleep")
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_storage_503_then_201_records_one_message(self, mock_post, sleep):
+        unavailable = _http_error(503, {"detail": "Media storage temporarily unavailable"})
+        mock_post.side_effect = [unavailable, _mock_response()]
+
+        result = _run(lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"abc"]))
+
+        assert result["messages_sent"] == [{"text": "Hello"}]
+        assert mock_post.call_count == 2
+        sleep.assert_called_once_with(BroadcastSender.BROADCAST_MEDIA_RETRY_BACKOFF_SECONDS)
+
+    @patch("weni.broadcasts.sender.time.sleep")
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_storage_503_twice_records_nothing(self, mock_post, _sleep):
+        unavailable = _http_error(503, {"detail": "Media storage temporarily unavailable"})
+        mock_post.side_effect = [unavailable, unavailable]
+
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"abc"])
+        )
+
+        assert isinstance(error, BroadcastSenderError)
+        assert result["messages_sent"] == []
+        assert mock_post.call_count == 2
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_timeout_is_not_retried(self, mock_post):
+        mock_post.side_effect = requests.exceptions.Timeout("timed out")
+
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"abc"])
+        )
+
+        assert isinstance(error, BroadcastSenderError)
+        assert result["messages_sent"] == []
+        assert mock_post.call_count == 1
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_connection_error_is_not_retried(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ConnectionError("reset")
+
+        result, error = _run_catching(
+            lambda tool: tool.broadcasts.send(Text(text="Hello"), files=[b"abc"])
+        )
+
+        assert isinstance(error, BroadcastSenderError)
+        assert result["messages_sent"] == []
+        assert mock_post.call_count == 1
+
+
+def _run_catching(send: Any) -> tuple[dict[str, Any], BaseException | None]:
+    caught: dict[str, BaseException] = {}
+
+    def wrapped(tool: Any) -> None:
+        try:
+            send(tool)
+        except (BroadcastSenderError, BroadcastMediaError) as exc:
+            caught["error"] = exc
+
+    return _run(wrapped), caught.get("error")
+
+
+def _http_error(status: int, body: str | dict[str, Any]) -> MagicMock:
+    response = MagicMock()
+    response.status_code = status
+    if isinstance(body, str):
+        response.text = body
+        response.json.side_effect = ValueError("not json")
+    else:
+        response.text = json.dumps(body)
+        response.json.return_value = body
+    response.raise_for_status.side_effect = requests.exceptions.HTTPError(response=response)
+    return response
+
+
+def _assert_multipart(mock_post: MagicMock, body: dict[str, Any], blobs: list[bytes]) -> None:
+    mock_post.assert_called_once()
+    kwargs = mock_post.call_args.kwargs
+    assert kwargs["data"]["payload"] == json.dumps(body)
+    assert kwargs["files"] == [("files", blob) for blob in blobs]
+    assert kwargs["headers"] == {"Authorization": "Bearer test-token"}
+    assert "Content-Type" not in kwargs["headers"]
+    assert kwargs["timeout"] == TIMEOUT
+    assert "json" not in kwargs

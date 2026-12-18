@@ -2,16 +2,26 @@
 Tests for BroadcastSender class (HTTP-based).
 """
 
+import io
+import logging
 import os
+import pathlib
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from weni.broadcasts.sender import (
+    BroadcastMediaError,
     BroadcastSender,
     BroadcastSenderError,
 )
 from weni.context import Context
+
+TIMEOUT = (
+    BroadcastSender.BROADCAST_CONNECT_TIMEOUT_SECONDS,
+    BroadcastSender.BROADCAST_READ_TIMEOUT_SECONDS,
+)
 
 
 def create_context(
@@ -219,6 +229,7 @@ class TestBroadcastSenderSend:
             "https://flows.weni.ai/api/v2/whatsapp_broadcasts.json",
             headers={"Content-Type": "application/json", "Authorization": "Bearer test-token"},
             json={"msg": {"text": "Hello!"}, "urns": ["whatsapp:5511999999999"], "channel": "ch-123"},
+            timeout=TIMEOUT,
         )
 
     @patch("weni.broadcasts.sender.requests.post")
@@ -248,6 +259,7 @@ class TestBroadcastSenderSend:
             sender.send({"text": "Hello"})
 
         assert "Failed to send broadcast" in str(exc_info.value)
+        assert mock_post.call_count == 1
 
 
 class TestBroadcastSenderSendBatch:
@@ -265,6 +277,7 @@ class TestBroadcastSenderSendBatch:
 
         assert len(results) == 2
         assert mock_post.call_count == 2
+        assert all(call.kwargs["timeout"] == TIMEOUT for call in mock_post.call_args_list)
 
     @patch("weni.broadcasts.sender.requests.post")
     def test_send_batch_empty(self, mock_post):
@@ -274,3 +287,157 @@ class TestBroadcastSenderSendBatch:
 
         assert results == []
         mock_post.assert_not_called()
+
+
+class TestBroadcastSenderMedia:
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_json_503_is_not_retried(self, mock_post):
+        mock_post.return_value = _error_response(503, {"detail": "Media storage temporarily unavailable"})
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        with pytest.raises(BroadcastSenderError):
+            sender.send({"text": "Hello"})
+
+        assert mock_post.call_count == 1
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_empty_bytes_path_text_read_and_bytearray(self, mock_post):
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        with pytest.raises(BroadcastMediaError, match="empty"):
+            sender.send({"text": "Hello"}, files=[b""])
+
+        with pytest.raises(BroadcastMediaError, match="path or string"):
+            # Path is not BroadcastFile; the ignore marks a call the runtime must reject.
+            sender.send({"text": "Hello"}, files=[pathlib.Path("photo.png")])  # type: ignore[list-item]
+
+        class TextFile:
+            def read(self) -> str:
+                return "hello"
+
+        with pytest.raises(BroadcastMediaError, match="bytes"):
+            # A text-mode read is not BroadcastFile; the runtime must reject it.
+            sender.send({"text": "Hello"}, files=[TextFile()])  # type: ignore[list-item]
+
+        with pytest.raises(BroadcastMediaError, match="bytearray"):
+            # bytearray is not BroadcastFile; the runtime must reject it.
+            sender.send({"text": "Hello"}, files=[bytearray(b"ab")])  # type: ignore[list-item]
+
+        mock_post.assert_not_called()
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_total_size_over_cap_does_not_post(self, mock_post):
+        assert BroadcastSender.MAX_BROADCAST_FILES_TOTAL_BYTES == 100 * 1024 * 1024
+        sender = BroadcastSender(create_context(project=_default_project()))
+        # The check uses the instance attribute. A small stand-in avoids a 100 MiB allocation.
+        sender.MAX_BROADCAST_FILES_TOTAL_BYTES = 4
+
+        with pytest.raises(BroadcastMediaError, match="total"):
+            sender.send({"text": "Hello"}, files=[b"12345"])
+
+        mock_post.assert_not_called()
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_binary_file_is_not_closed(self, mock_post):
+        mock_post.return_value = _ok_response()
+        handle = io.BytesIO(b"abc")
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        sender.send({"text": "Hello"}, files=[handle])
+
+        assert not handle.closed
+        assert mock_post.call_args.kwargs["files"] == [("files", b"abc")]
+
+    @patch("weni.broadcasts.sender.time.sleep")
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_exhausted_retry_logs_metadata_without_bytes(self, mock_post, _sleep, caplog):
+        unavailable = _error_response(503, {"detail": "Media storage temporarily unavailable"})
+        mock_post.side_effect = [unavailable, unavailable]
+        sender = BroadcastSender(create_context(project=_default_project(uuid="proj-9")))
+        blob = b"secret-bytes"
+
+        with caplog.at_level(logging.ERROR, logger="weni.broadcasts.sender"):
+            with pytest.raises(BroadcastSenderError):
+                sender.send({"text": "Hello"}, files=[blob])
+
+        assert mock_post.call_count == 2
+        record = caplog.records[-1]
+        # LogRecord has no static fields for logging extras.
+        assert record.project_uuid == "proj-9"  # type: ignore[attr-defined]
+        assert record.status_code == 503  # type: ignore[attr-defined]
+        assert record.file_count == 1  # type: ignore[attr-defined]
+        assert record.total_bytes == len(blob)  # type: ignore[attr-defined]
+        assert record.attempt == 2  # type: ignore[attr-defined]
+        assert blob not in record.getMessage().encode()
+        assert not any(isinstance(value, bytes) for value in record.__dict__.values())
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_multipart_without_token_omits_authorization(self, mock_post):
+        mock_post.return_value = _ok_response()
+        sender = BroadcastSender(create_context(project={"flows_url": "https://flows.weni.ai"}))
+
+        sender.send({"text": "Hello"}, files=[b"abc"])
+
+        assert mock_post.call_args.kwargs["headers"] == {}
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_non_file_input_is_rejected(self, mock_post):
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        with pytest.raises(BroadcastMediaError, match="binary file"):
+            # An int is not BroadcastFile; the runtime must reject it.
+            sender.send({"text": "Hello"}, files=[1])  # type: ignore[list-item]
+
+        mock_post.assert_not_called()
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_non_json_503_is_not_retried(self, mock_post):
+        response = _error_response(503, {"detail": "something else"})
+        response.json.side_effect = ValueError("not json")
+        mock_post.return_value = response
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        with pytest.raises(BroadcastSenderError, match="503"):
+            sender.send({"text": "Hello"}, files=[b"abc"])
+
+        assert mock_post.call_count == 1
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_multipart_http_error_without_a_response_body(self, mock_post):
+        response = MagicMock()
+        response.status_code = 400
+        error = requests.exceptions.HTTPError("boom")
+        error.response = None  # type: ignore[assignment]  # HTTPError.response is optional at runtime
+        response.raise_for_status.side_effect = error
+        mock_post.return_value = response
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        with pytest.raises(BroadcastSenderError, match="request failed"):
+            sender.send({"text": "Hello"}, files=[b"abc"])
+
+    @patch("weni.broadcasts.sender.requests.post")
+    def test_multipart_400_with_unreadable_body_omits_the_body(self, mock_post):
+        response = _error_response(400, {"files": {"0": ["nope"]}})
+        response.json.side_effect = ValueError("not json")
+        mock_post.return_value = response
+        sender = BroadcastSender(create_context(project=_default_project()))
+
+        with pytest.raises(BroadcastSenderError, match="returned 400$"):
+            sender.send({"text": "Hello"}, files=[b"abc"])
+
+
+def _ok_response() -> MagicMock:
+    response = MagicMock()
+    response.status_code = 201
+    response.json.return_value = {"id": 1}
+    response.raise_for_status.return_value = None
+    return response
+
+
+def _error_response(status: int, body: dict) -> MagicMock:
+    response = MagicMock()
+    response.status_code = status
+    response.text = str(body)
+    response.json.return_value = body
+    response.raise_for_status.side_effect = requests.exceptions.HTTPError(response=response)
+    return response
