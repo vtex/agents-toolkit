@@ -4,8 +4,11 @@ Tests for Broadcast class.
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from weni.broadcasts.broadcast import Broadcast
 from weni.broadcasts.messages import Text
+from weni.broadcasts.sender import BroadcastMediaError, BroadcastSenderError
 from weni.context import Context
 
 
@@ -41,41 +44,88 @@ class TestBroadcast:
     @patch("weni.broadcasts.sender.BroadcastSender")
     def test_send_registers_and_sends(self, mock_sender_class):
         """Test that send registers the message on the tool and sends via HTTP."""
+        order: list[str] = []
         mock_sender = MagicMock()
-        mock_sender.send.return_value = {"id": 1}
+        mock_sender.send.side_effect = lambda *args, **kwargs: order.append("send") or {"id": 1}
         mock_sender_class.return_value = mock_sender
 
         mock_tool = MagicMock()
         mock_tool.context = create_context(project={"auth_token": "tk"})
         mock_tool._pending_operations = {"messages_sent": []}
+        mock_tool._register_operation.side_effect = lambda *args, **kwargs: order.append("register")
 
         with patch.object(Broadcast, '_get_sender', return_value=mock_sender):
             broadcast = Broadcast(mock_tool)
             broadcast.send(Text(text="Hello!"))
 
+        assert order == ["send", "register"]
         mock_tool._register_operation.assert_called_once_with("messages_sent", {"text": "Hello!"})
-        mock_sender.send.assert_called_once_with({"text": "Hello!"})
+        mock_sender.send.assert_called_once_with({"text": "Hello!"}, files=None)
 
     @patch("weni.broadcasts.sender.BroadcastSender")
-    def test_send_many_registers_all_and_sends_batch(self, mock_sender_class):
-        """Test that send_many registers all messages and sends as batch."""
+    def test_send_does_not_register_when_sender_fails(self, mock_sender_class):
         mock_sender = MagicMock()
+        mock_sender.send.side_effect = BroadcastSenderError("rejected")
         mock_sender_class.return_value = mock_sender
 
         mock_tool = MagicMock()
         mock_tool.context = create_context(project={"auth_token": "tk"})
         mock_tool._pending_operations = {"messages_sent": []}
 
+        with patch.object(Broadcast, "_get_sender", return_value=mock_sender):
+            broadcast = Broadcast(mock_tool)
+            with pytest.raises(BroadcastSenderError):
+                broadcast.send(Text(text="Hello!"))
+
+        mock_tool._register_operation.assert_not_called()
+
+    @patch("weni.broadcasts.sender.BroadcastSender")
+    def test_send_many_registers_all_and_sends_batch(self, mock_sender_class):
+        """Test that send_many registers all messages and sends as batch."""
+        order: list[tuple[str, str]] = []
+        mock_sender = MagicMock()
+
+        def prepare(payload, files=None):
+            order.append(("prepare", payload["text"]))
+            return payload
+
+        def post(prepared):
+            order.append(("post", prepared["text"]))
+            return {"id": 1}
+
+        mock_sender.prepare.side_effect = prepare
+        mock_sender.post.side_effect = post
+        mock_sender_class.return_value = mock_sender
+
+        mock_tool = MagicMock()
+        mock_tool.context = create_context(project={"auth_token": "tk"})
+        mock_tool._pending_operations = {"messages_sent": []}
+        mock_tool._register_operation.side_effect = lambda key, value: order.append(("register", value["text"]))
+
         with patch.object(Broadcast, '_get_sender', return_value=mock_sender):
             broadcast = Broadcast(mock_tool)
             broadcast.send_many([Text(text="Msg 1"), Text(text="Msg 2")])
 
-        assert mock_tool._register_operation.call_count == 2
-        mock_sender.send_batch.assert_called_once()
-        payloads = mock_sender.send_batch.call_args[0][0]
-        assert len(payloads) == 2
-        assert payloads[0]["text"] == "Msg 1"
-        assert payloads[1]["text"] == "Msg 2"
+        assert order == [
+            ("prepare", "Msg 1"),
+            ("prepare", "Msg 2"),
+            ("post", "Msg 1"),
+            ("register", "Msg 1"),
+            ("post", "Msg 2"),
+            ("register", "Msg 2"),
+        ]
+        mock_sender.send_batch.assert_not_called()
+
+    def test_send_many_rejects_a_files_length_mismatch(self):
+        mock_tool = MagicMock()
+        mock_tool.context = create_context()
+        mock_tool._pending_operations = {"messages_sent": []}
+        broadcast = Broadcast(mock_tool)
+
+        with pytest.raises(BroadcastMediaError):
+            broadcast.send_many([Text(text="Msg 1")], files=[[b"a"], [b"b"]])
+
+        mock_tool._register_operation.assert_not_called()
 
     def test_send_many_empty_does_nothing(self):
         """Test that send_many with empty list does nothing."""

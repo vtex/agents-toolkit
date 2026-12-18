@@ -220,7 +220,27 @@ self.broadcasts.send(Text(
 
 `custom_data` is keyword-only, so existing positional calls such as `Text("Hello")` stay valid. It is omitted from the payload when it is missing or `{}`. Values that are not a dict, or that `json.dumps` cannot serialize, raise `TypeError` before the request is sent.
 
-The same argument works on every message type (`QuickReply`, `WhatsAppCarousel`, `PixPayment`, and the rest). Define `format_message` in the class body of any new message type so the injection hook can wrap it. Assigning `format_message` after the class has been created does not pick the hook up.
+The same argument works on every message type that goes on WebChat channels (`QuickReply`, `PixPayment`, and the rest). Define `format_message` in the class body of any new message type so the injection hook can wrap it. Assigning `format_message` after the class has been created does not pick the hook up.
+
+## Sending media files
+
+Pass file bytes with the broadcast when the file has no public URL. The target environment must run Flows >= 3.115.0. Omit `files`, or pass `None` or an empty list, and the call stays a JSON POST.
+
+```python
+self.broadcasts.send(
+    Text(text="Here is your receipt"),
+    files=[open("receipt.pdf", "rb").read()],
+)
+
+self.broadcasts.send_many(
+    [Text(text="Hello"), Text(text="Photo")],
+    files=[None, [image_bytes]],
+)
+```
+
+`files` accepts `bytes` and binary file objects. Paths and base64 strings are rejected before the request is sent. At most 10 files can be sent, and their total size cannot exceed 100 MiB. Flows detects the type from the bytes and enforces the per-type size limits. A rejected file comes back as a `BroadcastSenderError` whose message is keyed by the file's position, starting at 0.
+
+The file bytes are not copied into `messages_sent`. That list still holds the message payload.
 
 ## Sending Multiple Messages
 

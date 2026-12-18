@@ -1,6 +1,20 @@
 # Changelog
 
-## [2.10.0] - 2026-09-30
+## [2.11.0] - 2026-12-18
+
+### Added
+
+- Send media files with a broadcast by passing `files` to `Broadcast.send`, `send_many`, and `send_broadcast`. When files are present the toolkit POSTs multipart to Flows. Requires Flows >= 3.115.0.
+
+### Fixed
+
+- Record `messages_sent` only after the broadcast POST succeeds, so a rejected send is not reported as sent.
+
+## [2.10.1] - 2-26-11-06
+
+- feat: custom_data support on all broadcast messages (backward compatible)
+
+## [2.10.0] - 2026-10-09
 
 - feat: add VTEX order helpers `self.get_order`, `self.get_order_document`, and `self.search_orders` so tools pass an order id or a search query instead of a proxy path
 

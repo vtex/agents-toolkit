@@ -17,6 +17,8 @@ from weni.broadcasts.messages import (
     WhatsAppProductGroup,
 )
 from weni.broadcasts.sender import (
+    BroadcastFile,
+    BroadcastMediaError,
     BroadcastSender,
     BroadcastSenderConfigError,
     BroadcastSenderError,
@@ -29,6 +31,8 @@ __all__ = [
     # Exceptions
     "BroadcastSenderError",
     "BroadcastSenderConfigError",
+    "BroadcastMediaError",
+    "BroadcastFile",
     # Message types
     "Message",
     "Text",
